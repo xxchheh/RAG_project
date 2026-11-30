@@ -45,6 +45,26 @@ class GeneratedAnswerTests(unittest.TestCase):
             with self.subTest(citations=citations), self.assertRaisesRegex(ValueError,'引用校验'):
                 generate_answer('问题',[self.hit],lambda:Model(result))
 
+    def test_chat_repairs_layout_and_preserves_original_quote(self):
+        hit = {**self.hit, 'text': '应检查润滑\n油，必要时更换。'}
+        paragraph = {'text': '应检查润滑情况。 [7]', 'citations': [
+            {'knowledge_id': 'k1', 'quote': '应检查润滑油， 必要时更换。'}]}
+        model = Model({'paragraphs': [paragraph]})
+        result = generate_answer('怎么处理？', [hit], lambda: model, repair=True)
+        self.assertEqual(model.calls, 1)
+        self.assertEqual(result['answer'], '应检查润滑情况。 [1]')
+        self.assertEqual(result['citations'][0]['quote'], hit['text'])
+
+    def test_chat_rejects_changed_thresholds_even_after_repair(self):
+        hit = {**self.hit, 'text': '阈值 ≥ 1.2 mm/s。'}
+        for quote in ('阈值 > 1.2 mm/s。', '阈值 ≥ 12 mm/s。', '阈值 ≥ 1.2 m/s。'):
+            with self.subTest(quote=quote):
+                model = Model({'paragraphs': [{'text': quote, 'citations': [
+                    {'knowledge_id': 'k1', 'quote': quote}]}]})
+                with self.assertRaisesRegex(ValueError, '引文与本轮证据原文不匹配'):
+                    generate_answer('阈值是多少？', [hit], lambda: model, repair=True)
+                self.assertEqual(model.calls, 2)
+
     def test_no_evidence_skips_model_and_model_can_report_insufficient(self):
         def unexpected(): self.fail('空依据不应调用模型')
         self.assertEqual(generate_answer('问题',[],unexpected)['status'],'insufficient_evidence')

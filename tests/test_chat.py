@@ -91,6 +91,31 @@ class ChatTests(unittest.TestCase):
         self.assertEqual(self.post(history=[{'query':'原因','answer':'轴承'}]).status_code,400)
         self.model.identifier = 'invented'
         self.assertEqual(self.post().status_code,400)
+
+    def test_repairs_invalid_json_without_changing_the_retrieval_context(self):
+        history = [{'query': self.body['query'], 'answer': '请检查润滑油。'}]
+        original = self.model.complete
+        failed = set()
+
+        def complete(messages):
+            result = original(messages)
+            payload = json.loads(messages[-1]['content'])
+            stage = 'rewrite' if 'history' in payload else 'answer'
+            if stage not in failed:
+                failed.add(stage)
+                return {'content': '无效 JSON'}
+            return result
+
+        self.model.complete = complete
+        response = self.post(query='怎么处理？', history=history)
+        self.assertEqual(response.status_code, 200, response.text)
+        result = response.json()
+        self.assertEqual(result['status'], 'answered')
+        self.assertEqual(result['retrieval_query'], self.model.rewrite['query'])
+        self.assertEqual(len(self.model.calls), 4)
+        for first, repaired in zip(self.model.calls[::2], self.model.calls[1::2]):
+            self.assertEqual(first[-1], repaired[-1])
+            self.assertIn('JSON 格式无效', repaired[0]['content'])
     def test_no_applicable_evidence_is_not_a_successful_answer(self):
         result = self.post(device_type='fan').json()
         self.assertEqual(result['status'],'insufficient_evidence')

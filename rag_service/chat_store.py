@@ -30,7 +30,7 @@ def repair_legacy_conditions(session):
 
     changed = False
     for turn in session['turns']:
-        for item in (turn.get('result') or {}).get('items', []):
+        for item in (turn.get('result') or turn.get('evidence') or {}).get('items', []):
             rule = item.get('rule')
             if rule:
                 changed = visit(rule.get('condition')) or changed
@@ -132,6 +132,7 @@ class ChatStore:
                 if turn['query'] != query:
                     raise StoreError('重试问题与原问题不一致', 409)
                 turn.update(request_id=request_id, status='pending', result=None, error=None)
+                turn.pop('evidence', None)
             else:
                 turn = {'id': uuid4().hex, 'request_id': request_id, 'query': query, 'status': 'pending', 'result': None, 'error': None}
                 if not session['turns'] and session['automatic_title']:
@@ -140,12 +141,14 @@ class ChatStore:
             self.write(c, owner, session)
         return session, True
 
-    def finish(self, owner, identifier, request_id, result=None, error=None):
+    def finish(self, owner, identifier, request_id, result=None, error=None, evidence=None):
         with self.connection() as c:
             session = self.read(c, owner, identifier)
             turn = session['turns'][-1]
             if turn['request_id'] != request_id or turn['status'] != 'pending':
                 raise StoreError('会话状态已变化，请重新读取', 409)
             turn.update(status='failed' if error else 'succeeded', result=result, error=error)
+            if evidence is not None:
+                turn['evidence'] = evidence
             self.write(c, owner, session)
         return session

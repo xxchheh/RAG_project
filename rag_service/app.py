@@ -421,10 +421,11 @@ def create_app(settings=None, embedder=None, model=None, model_factory=None, ans
         result = generate_answer(body.query, found['items'], get_answer_model)
         return {**found, **result}
 
-    @app.post(prefix+'/chat', dependencies=read, response_model=wire.ChatAnswer, response_model_exclude_unset=True, responses=wire.ERROR_RESPONSES)
-    def chat(body: ChatQuery):
+    def run_chat(body: ChatQuery):
         from .chat import bounded_history, resolve_question
+        from .common import DemoError
         from .generated_answers import generate_answer
+        from .model_output import ModelOutputError, ModelRequestError
         # Resolve the release before invoking a model, including clarification turns.
         rel = active_release(body.kb_id, body.release_id)
         history = bounded_history([turn.model_dump() for turn in body.history])
@@ -432,11 +433,21 @@ def create_app(settings=None, embedder=None, model=None, model_factory=None, ans
         if clarification:
             return {'kb_id': body.kb_id, 'release_id': rel['id'], 'profile': rel['profile'], 'items': [],
                     'status': 'clarification_required', 'answer': clarification, 'citations': [],
-                    'mode': 'grounded_generation', 'model_info': {}, 'retrieval_query': None}
+                    'mode': 'grounded_generation', 'model_info': {}, 'retrieval_query': None}, None
         found = retrieve(Query(kb_id=body.kb_id, release_id=rel['id'], query=question,
                                device_type=body.device_type, top_k=body.top_k))
-        result = generate_answer(body.query, found['items'], get_answer_model, history, question)
-        return {**found, **result, 'retrieval_query': question}
+        try:
+            result = generate_answer(body.query, found['items'], get_answer_model, history, question, repair=True)
+        except (ModelOutputError, ModelRequestError, DemoError) as error:
+            return found, error
+        return {**found, **result, 'retrieval_query': question}, None
+
+    @app.post(prefix+'/chat', dependencies=read, response_model=wire.ChatAnswer, response_model_exclude_unset=True, responses=wire.ERROR_RESPONSES)
+    def chat(body: ChatQuery):
+        result, error = run_chat(body)
+        if error is not None:
+            raise error
+        return result
 
     @app.get(prefix+'/chat/sessions', response_model=list[wire.ConversationSummary], responses=wire.ERROR_RESPONSES)
     def list_sessions(token=Depends(read_auth)):
@@ -471,13 +482,18 @@ def create_app(settings=None, embedder=None, model=None, model_factory=None, ans
         history = [{'query': turn['query'], 'answer': turn['result']['answer']} for turn in session['turns'][:-1]
                    if turn['result'] and turn['result']['status'] != 'insufficient_evidence']
         try:
-            result = chat(ChatQuery(kb_id=session['kb_id'], release_id=session['release_id'],
-                                    device_type=session['device_type'], query=body.query,
-                                    history=history[-6:], top_k=body.top_k))
-            result = wire.ChatAnswer.model_validate(result).model_dump(exclude_unset=True)
+            result, error = run_chat(ChatQuery(kb_id=session['kb_id'], release_id=session['release_id'],
+                                               device_type=session['device_type'], query=body.query,
+                                               history=history[-6:], top_k=body.top_k))
+            if error is None:
+                result = wire.ChatAnswer.model_validate(result).model_dump(exclude_unset=True)
+            else:
+                evidence = wire.Retrieval.model_validate(result).model_dump(exclude_unset=True)
         except Exception as error:
             message = str(error) if isinstance(error, (ValueError, StoreError)) else '本轮生成失败，请重试或检查模型配置。'
             return chats.finish(owner, session_id, body.request_id, error=message)
+        if error is not None:
+            return chats.finish(owner, session_id, body.request_id, error=str(error), evidence=evidence)
         return chats.finish(owner, session_id, body.request_id, result=result)
 
     @app.get(prefix+'/rules', dependencies=read, response_model=wire.Rules, response_model_exclude_unset=True, responses=wire.ERROR_RESPONSES)

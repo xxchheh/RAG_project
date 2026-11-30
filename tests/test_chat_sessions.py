@@ -51,6 +51,30 @@ class SessionTests(unittest.TestCase):
         self.client.headers.clear()
         self.assertEqual(self.client.get('/api/v1/chat/sessions').status_code,401)
 
+    def test_failed_generation_keeps_retrieved_evidence_until_retry(self):
+        session = self.create()
+        identifier = self.model.identifier
+        self.model.identifier = 'invented'
+        response = self.message(session)
+        self.assertEqual(response.status_code, 200, response.text)
+        turn = response.json()['turns'][0]
+        self.assertEqual(turn['status'], 'failed')
+        self.assertIsNone(turn['result'])
+        self.assertIn('来源不在本轮证据中', turn['error'])
+        self.assertEqual(turn['evidence']['release_id'], session['release_id'])
+        self.assertEqual(turn['evidence']['items'][0]['id'], identifier)
+        path = '/api/v1/chat/sessions/' + session['id']
+        self.assertEqual(self.client.get(path).json()['turns'][0], turn)
+
+        self.model.identifier = identifier
+        retried = self.message(session, request='retry', retry_turn_id=turn['id'])
+        self.assertEqual(retried.status_code, 200, retried.text)
+        retried_turn = retried.json()['turns'][0]
+        self.assertEqual(retried_turn['id'], turn['id'])
+        self.assertEqual(retried_turn['status'], 'succeeded')
+        self.assertEqual(retried_turn['result']['status'], 'answered')
+        self.assertNotIn('evidence', retried_turn)
+
     def test_fixed_release_followup_and_idempotency(self):
         session=self.create()
         first=self.message(session).json()

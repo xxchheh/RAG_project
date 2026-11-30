@@ -73,6 +73,17 @@ async function syncChat() {
   if (id && sessions.some(s=>s.id === id)) await openSession(id);
   else { conversation = freshChat(); rememberChat(); renderChat(); }
 }
+function chatEvidenceDetails(items) {
+  const evidence = el('details', null, 'chat-sources chat-evidence');
+  evidence.append(el('summary', '检索片段 · ' + items.length));
+  for (const hit of items) {
+    const item = el('section', null, 'citation');
+    item.append(el('p', hit.text, 'preserve-lines'), sourceCaption(hit.source));
+    evidence.append(item);
+  }
+  return evidence;
+}
+
 function renderChat() {
   $('chat-title').textContent = conversation.title || '新对话';
   $('rename-chat').disabled = !conversation.id; $('delete-chat').disabled = !conversation.id;
@@ -91,11 +102,12 @@ function renderChat() {
         result.citations.forEach((citation, i) => {const item = el('div', null, 'citation'); item.append(el('strong', '['+(i+1)+'] '+citation.source.title), el('blockquote', citation.quote), sourceCaption(citation.source)); refs.append(item);});
         assistant.append(refs);
       }
-      const evidence = el('details', null, 'chat-sources chat-evidence'); evidence.append(el('summary', '检索片段 · ' + result.items.length));
-      for (const hit of result.items) {const item = el('section', null, 'citation'); item.append(el('p', hit.text, 'preserve-lines'), sourceCaption(hit.source)); evidence.append(item);}
-      assistant.append(evidence, technicalDetails({'检索问题':result.retrieval_query || '本轮需要澄清', '发布版本':result.release_id, '回答模型':result.model_info?.model || '未调用生成模型'}));
+      assistant.append(chatEvidenceDetails(result.items), technicalDetails({'检索问题':result.retrieval_query || '本轮需要澄清', '发布版本':result.release_id, '回答模型':result.model_info?.model || '未调用生成模型'}));
     } else if (turn.error) {
       assistant.append(el('p', turn.error, 'chat-error'), button(index === conversation.turns.length-1 ? '重试本轮' : '本轮未完成', ()=>sendChat(index)));
+      if (turn.evidence?.items.length) {
+        assistant.append(el('p', '未能生成可靠回答，可直接查看本轮检索片段。', 'muted'), chatEvidenceDetails(turn.evidence.items));
+      }
     } else assistant.append(el('p', '正在检索并生成回答…', 'muted'));
     if (index !== conversation.turns.length-1 && turn.error) assistant.querySelector('button').disabled = true;
     root.append(assistant);
@@ -149,7 +161,7 @@ async function sendChat(retryIndex) {
 async function chatEvidence() {
   if (chatBusy) return;
   const last = conversation.turns.at(-1);
-  if (last?.result && !$('query').value.trim()) {
+  if ((last?.result || last?.evidence) && !$('query').value.trim()) {
     const details = [...$('chat-messages').querySelectorAll('.chat-assistant')].at(-1)?.querySelector('.chat-evidence');
     if (details) {details.open = true; details.scrollIntoView({block:'nearest'});} return;
   }

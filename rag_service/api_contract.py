@@ -229,6 +229,7 @@ class ConversationTurn(Output):
     status: Literal['pending', 'succeeded', 'failed']
     result: ChatAnswer | None
     error: str | None
+    evidence: Retrieval | None = None
 
 
 class Conversation(ConversationSummary):
