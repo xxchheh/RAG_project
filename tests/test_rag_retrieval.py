@@ -9,7 +9,7 @@ from urllib.error import HTTPError, URLError
 import numpy as np
 
 from rag_service.embeddings import EmbeddingConfig, EmbeddingProvider, split_text, validate_vectors
-from rag_service.retrieval import answer_question, build_index, retrieve
+from rag_service.retrieval import answer_question, build_index, retrieve, select_answer_evidence
 
 
 class FakeEmbedder:
@@ -48,6 +48,27 @@ class Model:
 
     def complete(self, messages):
         return {'content': json.dumps(self.result, ensure_ascii=False)}
+
+
+class AnswerEvidenceTests(unittest.TestCase):
+    def test_short_label_prefers_body_from_its_page_and_heading(self):
+        label = {'id': 'short', 'text': '无线智能传感器\n设备状态信号', 'source': {
+            'document_id': 'd1', 'locator': 'PDF物理页 12 / 内容 4 / text',
+        }}
+        body = {'id': 'full', 'text': '无线智能传感器\n无线传感器覆盖振动、温度和声音等状态信号，结合无线智能网关实现汇聚和传输。',
+                'source': {'document_id': 'd1', 'locator': 'PDF物理页 12 / 内容 1 / text'}}
+        self.assertEqual(select_answer_evidence([label, body], 1), [body])
+        self.assertEqual(select_answer_evidence([label, body], 2), [body, label])
+
+    def test_repeated_captions_do_not_displace_body_evidence(self):
+        captions = [{'id': f'caption-{i}', 'text': f'应用价值\n行业{i}', 'source': {
+            'document_id': 'd1', 'locator': f'PDF物理页 37 / 内容 {i} / caption',
+        }} for i in range(1, 4)]
+        body = {'id': 'benefits', 'text': '应用价值\n减少计划外停机', 'source': {
+            'document_id': 'd1', 'locator': 'PDF物理页 36 / 内容 1 / text',
+        }}
+        self.assertEqual(select_answer_evidence(captions + [body], 2), [captions[0], body])
+        self.assertEqual(select_answer_evidence(captions + [body], 4), [captions[0], body, *captions[1:]])
 
 
 class EmbeddingTests(unittest.TestCase):

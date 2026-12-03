@@ -2,10 +2,12 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 from fastapi.testclient import TestClient
 from rag_service.app import create_app
 from rag_service.config import Settings
 from rag_service.chat import bounded_history, resolve_question
+from rag_service.retrieval import retrieve
 
 
 class Embedding:
@@ -116,6 +118,31 @@ class ChatTests(unittest.TestCase):
         for first, repaired in zip(self.model.calls[::2], self.model.calls[1::2]):
             self.assertEqual(first[-1], repaired[-1])
             self.assertIn('JSON 格式无效', repaired[0]['content'])
+
+    def test_compound_chat_retrieves_each_subquery_and_falls_back_on_invalid_plan(self):
+        question = '轴承为什么磨损？发现磨损后如何处理？'
+        original = self.model.complete
+
+        def complete(messages):
+            payload = json.loads(messages[-1]['content'])
+            if 'retrieval_question' in payload and 'evidence' not in payload:
+                return plan
+            return original(messages)
+
+        self.model.complete = complete
+        for plan, expected in (
+            ({'content': '{"queries":["轴承磨损成因","轴承磨损的处理"]}'},
+             [question, '轴承磨损成因', '轴承磨损的处理']),
+            ({'content': '无效 JSON'}, [question]),
+        ):
+            with self.subTest(plan=plan), patch('rag_service.retrieval.retrieve', wraps=retrieve) as search:
+                response = self.post(query=question, top_k=3, release_id=self.release['id'])
+                self.assertEqual(response.status_code, 200, response.text)
+                result = response.json()
+                self.assertEqual(result['status'], 'answered')
+                self.assertEqual(result['retrieval_query'], question)
+                self.assertEqual(len(result['items']), 1)
+                self.assertEqual([call.args[0] for call in search.call_args_list], expected)
     def test_no_applicable_evidence_is_not_a_successful_answer(self):
         result = self.post(device_type='fan').json()
         self.assertEqual(result['status'],'insufficient_evidence')

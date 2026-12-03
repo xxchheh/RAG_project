@@ -2,6 +2,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 from fastapi.testclient import TestClient
 from rag_service.app import create_app
 from rag_service.config import Settings
@@ -64,6 +65,45 @@ class GeneratedAnswerTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, '引文与本轮证据原文不匹配'):
                     generate_answer('阈值是多少？', [hit], lambda: model, repair=True)
                 self.assertEqual(model.calls, 2)
+
+    def test_analysis_review_can_complete_comparison_using_current_evidence(self):
+        question = '事后维修与预测性维护在时机和成本上有什么区别？'
+        hit = dict(self.hit, text='事后维修在故障后抢修。预测性维护在预警后安排检修，可降低紧急抢修成本。')
+        draft = {'paragraphs': [{'text': '预测性维护在预警后安排检修。',
+                                 'citations': [{'knowledge_id': 'k1', 'quote': '预测性维护在预警后安排检修'}]}]}
+        reviewed = {'paragraphs': [{'text': '事后维修发生在故障之后。预测性维护在预警后安排检修，可降低紧急抢修成本。',
+                                    'citations': [{'knowledge_id': 'k1', 'quote': hit['text']}]}]}
+        with patch.object(Model, 'complete', side_effect=[
+            {'content': json.dumps(draft)}, {'content': json.dumps(reviewed)},
+        ]) as complete:
+            result = generate_answer(question, [hit], lambda: Model(None), repair=True)
+        self.assertIn('事后维修发生在故障之后', result['answer'])
+        self.assertEqual(result['citations'][0]['quote'], hit['text'])
+        self.assertEqual(complete.call_count, 2)
+        review = json.loads(complete.call_args.args[0][-1]['content'])
+        self.assertEqual(review['question'], question)
+        self.assertEqual(review['evidence'][0]['text'], hit['text'])
+        self.assertIn('预测性维护在预警后安排检修', review['draft_answer'])
+
+    def test_unusable_review_keeps_valid_initial_answer(self):
+        changed = self.result()
+        changed['paragraphs'][0]['citations'][0]['quote'] = '资料中没有这句话'
+        for revision in ({'content': json.dumps(changed)}, {'content': '{'},
+                         {'content': '{"paragraphs": null}'}, TimeoutError()):
+            with self.subTest(revision=revision), patch.object(Model, 'complete', side_effect=[
+                {'content': json.dumps(self.result())}, revision,
+            ]) as complete:
+                result = generate_answer('为什么需要检查润滑？', [self.hit], lambda: Model(None), repair=True)
+                self.assertEqual(result['status'], 'answered')
+                self.assertIn('排查重点', result['answer'])
+                self.assertEqual(complete.call_count, 2)
+
+    def test_multiple_choice_with_analysis_words_skips_extra_review(self):
+        model = Model(self.result())
+        question = '下列哪个是磨损的原因？\nA. 润滑不足\nB. 润滑充分'
+        result = generate_answer(question, [self.hit], lambda: model)
+        self.assertEqual(result['status'], 'answered')
+        self.assertEqual(model.calls, 1)
 
     def test_no_evidence_skips_model_and_model_can_report_insufficient(self):
         def unexpected(): self.fail('空依据不应调用模型')

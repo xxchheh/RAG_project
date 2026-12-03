@@ -2,6 +2,7 @@
 from __future__ import annotations
 import secrets
 import os
+from itertools import zip_longest
 from pathlib import Path
 from typing import Literal
 from fastapi import FastAPI, BackgroundTasks, Depends, File, Form, UploadFile, HTTPException
@@ -400,12 +401,28 @@ def create_app(settings=None, embedder=None, model=None, model_factory=None, ans
             raise StoreError('知识库不存在或已归档',404)
         return store.release(kb_id, release_id, include_index=True)
 
+    def find_evidence(body: Query, *, analysis_question=None):
+        from .generated_answers import needs_analysis_review, needs_subqueries
+        from .retrieval import plan_answer_queries, retrieve as search, select_answer_evidence
+        rel=active_release(body.kb_id,body.release_id)
+        analysis = analysis_question is not None and needs_analysis_review(analysis_question)
+        candidate_count = min(50, body.top_k * 3) if analysis else body.top_k
+
+        def ranked(query):
+            return search(query, rel['entries'], rel['index'], embedder, candidate_count, body.device_type)
+
+        hits = ranked(body.query)
+        if analysis:
+            if hits and body.top_k > 1 and needs_subqueries(analysis_question):
+                queries = plan_answer_queries(analysis_question, body.query, get_answer_model, min(4, body.top_k - 1))
+                rankings = [hits, *(ranked(query) for query in queries)]
+                hits = (hit for row in zip_longest(*rankings) for hit in row if hit is not None)
+            hits = select_answer_evidence(hits, body.top_k)
+        return {'release_id':rel['id'],'kb_id':body.kb_id,'profile':rel['profile'],'items':hits}
+
     @app.post(prefix+'/retrieve', dependencies=read, response_model=wire.Retrieval, response_model_exclude_unset=True, responses=wire.ERROR_RESPONSES)
     def retrieve(body: Query):
-        from .retrieval import retrieve as search
-        rel=active_release(body.kb_id,body.release_id)
-        hits=search(body.query,rel['entries'],rel['index'],embedder,body.top_k,body.device_type)
-        return {'release_id':rel['id'],'kb_id':body.kb_id,'profile':rel['profile'],'items':hits}
+        return find_evidence(body)
 
     @app.post(prefix+'/answers', dependencies=read, response_model=wire.Answer, response_model_exclude_unset=True, responses=wire.ERROR_RESPONSES)
     def answers(body: Query):
@@ -417,7 +434,7 @@ def create_app(settings=None, embedder=None, model=None, model_factory=None, ans
     @app.post(prefix+'/generated-answers', dependencies=read, response_model=wire.GeneratedAnswer, response_model_exclude_unset=True, responses=wire.ERROR_RESPONSES)
     def generated_answers(body: Query):
         from .generated_answers import generate_answer
-        found = retrieve(body)
+        found = find_evidence(body, analysis_question=body.query)
         result = generate_answer(body.query, found['items'], get_answer_model)
         return {**found, **result}
 
@@ -434,8 +451,9 @@ def create_app(settings=None, embedder=None, model=None, model_factory=None, ans
             return {'kb_id': body.kb_id, 'release_id': rel['id'], 'profile': rel['profile'], 'items': [],
                     'status': 'clarification_required', 'answer': clarification, 'citations': [],
                     'mode': 'grounded_generation', 'model_info': {}, 'retrieval_query': None}, None
-        found = retrieve(Query(kb_id=body.kb_id, release_id=rel['id'], query=question,
-                               device_type=body.device_type, top_k=body.top_k))
+        found = find_evidence(Query(kb_id=body.kb_id, release_id=rel['id'], query=question,
+                                    device_type=body.device_type, top_k=body.top_k),
+                              analysis_question=body.query)
         try:
             result = generate_answer(body.query, found['items'], get_answer_model, history, question, repair=True)
         except (ModelOutputError, ModelRequestError, DemoError) as error:
